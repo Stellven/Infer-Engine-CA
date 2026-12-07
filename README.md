@@ -1,4 +1,22 @@
-# SparkMiMo-Engine: 面向 NVIDIA DGX Spark 的 MiMo-V2.6-Flash-MOPD 定制 2-Bit (`Q2_MX`) 推理引擎
+<div align="center">
+
+# SparkMiMo-Engine
+
+**面向 NVIDIA DGX Spark (`GB10 sm_121`) 的 MiMo-V2.6-Flash-MOPD 定制 2-Bit (`Q2_MX`) 推理引擎**
+
+[![简体中文](https://img.shields.io/badge/语言-简体中文%20(当前)-2ea44f?style=for-the-badge)](README.md)
+[![English](https://img.shields.io/badge/Language-English-0969da?style=for-the-badge)](README_EN.md)
+
+[![Hardware](https://img.shields.io/badge/Hardware-NVIDIA%20DGX%20Spark%20(GB10%20sm__121)-76b900?style=flat-square)](README.md)
+[![Model](https://img.shields.io/badge/Model-MiMo--V2.6--Flash--MOPD%20(309B%2F15B)-ff6900?style=flat-square)](README.md)
+[![Quantization](https://img.shields.io/badge/Quant-Q2__MX%20(2.50%20bpw)-purple?style=flat-square)](README.md)
+[![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
+
+**🌐 语言选择 / Language**: **简体中文** | [**English**](README_EN.md)
+
+</div>
+
+---
 
 **SparkMiMo-Engine** 是专为 **NVIDIA DGX Spark**（搭载 **GB10 Grace-Blackwell Superchip**，`sm_121` 计算架构，**128 GB LPDDR5x 统一内存 UMA @ 273 GB/s**，运行 **DGX OS**）深度定制的 `llama.cpp` 衍生推理引擎，针对 **Xiaomi MiMo-V2.6-Flash-MOPD-MXFP4**（309B 总参数 / 15B 激活参数稀疏 MoE + 混合 SWA 注意力 + 5 层 DFlash MTP 投机头）单路及 1~4 低并发 Agent 极致交互场景构建。
 
@@ -10,7 +28,7 @@
 | :--- | :--- | :--- |
 | **128 GB UMA 显存容量瓶颈** | 原生 `MXFP4` 权重约 **165 GB**，超出单台 DGX Spark 128 GB 物理内存；若转 `BF16` 中间文件需 **618 GB** 磁盘空间。 | 设计硬件对齐 **`GGML_TYPE_Q2_MX` (`41`, 2.50 bpw)** 微缩放格式，无损继承 `MXFP4` 的 32 元素 **`E8M0`** 指数并引入 4 组含精确零值峰度码本；**流式直转免 600 GB 中间文件**，主模型收敛至 **94.3 GiB**。 |
 | **UMA 双页缓存 OOM 崩溃** | `--no-mmap` 读取 94 GiB GGUF 时，Linux Page Cache 与 CUDA 统一内存各占 94 GiB（合计 188 GiB > 128 GB），加载过半即触发 OOM。 | 定制 `spark_uma_pread_evict_pagecache` 加载器，每读取 **64 MiB** 立即调用 `POSIX_FADV_DONTNEED` 驱逐页缓存，加载期 OS 页缓存开销恒定 **≤ 64 MiB**。 |
-| **GB10 24 MB L2 缓存冲刷** | 每步解码流式读取 ~4.5 GB MoE 专家权重，将 39 层 `SWA=128` KV Cache 反复踢出 GB10 的 24 MB L2 缓存。 | `Q2_MX` 专家权重采用 PTX `ld.global.L1::evict_first.L2::evict_first` 流式绕过留存，同时调用 `cudaLimitPersistingL2CacheSize` 将 **13 MiB** 的 39 层 SWA KV Cache **永久钉在 GB10 L2 SRAM 内**。 |
+| **GB10 24 MB L2 缓存冲刷** | 每步解码流式读取 ~4.5 GB MoE 专家权重，将 39 层 `SWA=128` KV Cache 反复踢出 GB10 的 24 MB L2 缓存。 | `Q2_MX` 专家权重采用 PTX `ld.global.cs`（L1+L2 Evict-First）流式绕过留存，同时调用 `cudaLimitPersistingL2CacheSize` 将 **13 MiB** 的 39 层 SWA KV Cache **永久钉在 GB10 L2 SRAM 内**。 |
 | **2-Bit 反量化算力开销** | 传统 2-bit 查表需共享内存或转 FP16，产生 Bank Conflict 与指令膨胀。 | **4 条 PTX 指令完成反量化 + 内积**：2 次位移掩码 + 单条 `prmt.b32` (`__byte_perm`) 寄存器展开 `int8x4` 码本 + 硬件 `__dp4a` 整数点积；`mul_mat_id` 动态合并同专家多投机 Token 实现寄存器级权重复用。 |
 | **非对称 `192/128` + Sink 注意力** | MiMo-V2.6 采用 `DK=192, DV=128` 非对称头维度 + 可学习 Attention Sink + `39 SWA : 9 GA` 混合层，易回退慢速未融合算子拖慢 TTFT。 | 专写 `sm_121` **`192×128` + Learnable Sink FlashAttention** 内核（支持 `FP16` 与 `Q8_0` KV Cache 及 `SWA=128` 环形寻址），39/48 层注意力恒为 $O(128)$ 常数复杂度。 |
 | **`mimo2` MTP 投机解码缺失** | 上游 `draft-mtp` 报错 `MTP not supported for trunk architecture 'mimo2'`，单流解码受限于 273 GB/s 内存带宽。 | 实现 **双层级联投机解码引擎**：Tier-1 零带宽 $O(1)$ Agent JSON/代码轨迹后缀匹配（带 **MOPD 防工具调用死循环守卫**）+ Tier-2 **5 层 `DFlash` (SWA-1024) MTP 侧车** + 自适应深度 $K \in [2,7]$，单步目标验证一次吐出 4~6 个 Token。 |
@@ -36,6 +54,9 @@
 ```text
 .
 ├── CMakeLists.txt                                      # 独立核心库、Q2_MX 流式转换器、sm_121 内核与精度自测构建脚本
+├── README.md                                           # 中文项目文档（支持顶部一键切换中/英文）
+├── README_EN.md                                        # 英文项目文档（English Documentation）
+├── LICENSE                                             # MIT 开源许可证
 ├── include/
 │   ├── spark_q2_mx.h                                   # 40B 8字节对齐 block_q2_mx 格式、4组含零值峰度码本与主机接口
 │   ├── spark_dgx_runtime.h                             # DGX Spark UMA 零双缓存读取、GB10 L2 驻留与 X925 绑核接口
@@ -44,7 +65,7 @@
 │   ├── cpu/
 │   │   └── q2_mx_cpu.c                                 # 闭式加权 MSE 最优量化器、MXFP4 直转算子、ARMv9.2 NEON SDOT 内核
 │   └── cuda/
-│       ├── q2_mx_vecdot_sm121.cuh                      # sm_121 4指令 prmt.b32+__dp4a 展开与 L2 evict_first/evict_last 原语
+│       ├── q2_mx_vecdot_sm121.cuh                      # sm_121 4指令 prmt.b32+__dp4a 展开与 L2 cs/ca 缓存流控原语
 │       ├── q2_mx_moe_sm121.cu                          # 动态同专家合并 MoE mul_mat_id (MMVQ) 与低 TTFT 分块 Prefill (MMQ)
 │       ├── mimo2_fattn_sm121.cuh                       # MiMo-V2.6 非对称 192x128 + Learnable Sink FlashAttention (FP16/Q8_0 KV)
 │       └── mimo2_fattn_sm121.cu                        # FlashAttention CUDA Host Launcher
@@ -75,10 +96,11 @@
 
 ### 第一步：拉取 `llama.cpp`、植入定制内核并针对 `sm_121` + `Cortex-X925` 编译
 
-将本工程目录同步至 DGX Spark（例如 `/opt/spark-mimo-engine`），执行：
+在 DGX Spark 上克隆仓库并一键编译：
 
 ```bash
-chmod +x scripts/*.sh
+git clone https://github.com/Stellven/Infer-Engine-CA.git
+cd Infer-Engine-CA
 ./scripts/build_dgx_spark.sh
 ```
 > 该脚本会自动检测 `nvcc`（靶向 `-DCMAKE_CUDA_ARCHITECTURES="121"` 与 `-DGGML_CUDA_FA_ALL_QUANTS=ON`）与 Grace CPU（`-mcpu=cortex-x925`），编译 `spark-q2mx-transcode` 并自动运行 `test-q2-mx-accuracy` 校验位级精度，随后自动拉取并植入补丁编译定制版 `llama-server`。
