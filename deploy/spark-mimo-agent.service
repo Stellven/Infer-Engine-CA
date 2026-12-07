@@ -1,0 +1,24 @@
+[Unit]
+Description=SparkMiMo-Engine (MiMo-V2.6-Flash-MOPD Q2_MX on NVIDIA DGX Spark GB10)
+After=network-online.target nvidia-persistenced.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/spark-mimo-engine
+Environment="GGML_CUDA_ENABLE_UNIFIED_MEMORY=1"
+Environment="SPARK_PIN_X925=1"
+Environment="SPARK_UMA_FADV_DONTNEED=1"
+Environment="CUDA_DEVICE_MAX_CONNECTIONS=1"
+Environment="SPARK_AGENT_SLOTS=2"
+Environment="SPARK_TOTAL_CTX=262144"
+ExecStartPre=/opt/spark-mimo-engine/scripts/tune_dgx_os.sh
+ExecStart=/opt/spark-mimo-engine/scripts/serve_spark_agent.sh /models/MiMo-V2.6-Flash-MOPD-Q2_MX-Spark.gguf
+Restart=on-failure
+RestartSec=5
+LimitMEMLOCK=infinity
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
