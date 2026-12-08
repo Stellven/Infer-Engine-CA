@@ -32,9 +32,12 @@
 extern "C" {
 #endif
 
-/* Custom GGML enum ID assigned right after upstream GGML_TYPE_NVFP4 (40) */
+/*
+ * Custom GGML enum ID assigned right at upstream GGML_TYPE_COUNT (44 in llama.cpp v1.1.1 / ee3a819,
+ * right after GGML_TYPE_MXFP4=39, NVFP4=40, Q1_0=41, Q2_0=42, F8_E4M3=43).
+ */
 #ifndef GGML_TYPE_Q2_MX_ID
-#define GGML_TYPE_Q2_MX_ID 41
+#define GGML_TYPE_Q2_MX_ID 44
 #endif
 
 #define QK_MXFP4_MICRO 32
@@ -217,12 +220,57 @@ void transcode_mxfp4_to_q2_mx_row(
 
 void dequantize_row_q2_mx(const block_q2_mx * SPARK_RESTRICT x, float * SPARK_RESTRICT y, int64_t k);
 
-/* Quantized activation block matching ggml's block_q8_1 for CPU/ARMv9 SDOT & verification */
+/* Portable IEEE-754 FP16 <-> FP32 helpers for exact 36-byte binary compatibility with ggml's `block_q8_1` */
+static inline float spark_fp16_to_fp32(uint16_t h) {
+    const uint32_t w = (uint32_t)h << 16;
+    const uint32_t sign = w & 0x80000000u;
+    const uint32_t two_w = w + w;
+    const uint32_t exp_offset = 0xE0u << 23;
+    union { uint32_t u; float f; } exp_scale = { 0x7800000u };
+    union { uint32_t u; float f; } norm_v    = { (two_w >> 4) + exp_offset };
+    const float normalized = norm_v.f * exp_scale.f;
+    const uint32_t magic_mask = 126u << 23;
+    const float magic_bias = 0.5f;
+    union { uint32_t u; float f; } denorm_v  = { (two_w >> 17) | magic_mask };
+    const float denormalized = denorm_v.f - magic_bias;
+    const uint32_t two_zero = 0x01u << 27;
+    union { uint32_t u; float f; } res;
+    res.f = (two_w < two_zero) ? denormalized : normalized;
+    res.u |= sign;
+    return res.f;
+}
+
+static inline uint16_t spark_fp32_to_fp16(float f) {
+    union { float f; uint32_t u; } v = { f };
+    const uint32_t sign = (v.u >> 16) & 0x8000u;
+    const uint32_t rest = v.u & 0x7FFFFFFFu;
+    if (rest >= 0x47800000u) {
+        return (uint16_t)(sign | 0x7C00u); /* Inf / clamp */
+    }
+    if (rest < 0x33000000u) {
+        return (uint16_t)sign; /* Zero */
+    }
+    if (rest < 0x38800000u) {
+        /* Subnormal FP16 */
+        const uint32_t shift = 113u - (rest >> 23);
+        const uint32_t mant  = (0x800000u | (rest & 0x7FFFFFu)) >> shift;
+        return (uint16_t)(sign | ((mant + 0x1000u) >> 13));
+    }
+    return (uint16_t)(sign | (((rest - 0x38000000u + 0x1000u) >> 13) & 0x7FFFu));
+}
+
+/* Exact 36-byte binary match to ggml-common.h `block_q8_1` (`ggml_half d, s; int8_t qs[32]`) */
+#pragma pack(push, 2)
 typedef struct spark_block_q8_1 {
-    float   d;                 /* delta = max_abs / 127.0f */
-    float   s;                 /* d * sum(qs[i]) */
-    int8_t  qs[QK_MXFP4_MICRO];/* 32 x int8 activations */
+    uint16_t d;                 /* IEEE FP16 delta = max_abs / 127.0f */
+    uint16_t s;                 /* IEEE FP16 d * sum(qs[i]) */
+    int8_t   qs[QK_MXFP4_MICRO];/* 32 x int8 activations */
 } spark_block_q8_1;
+#pragma pack(pop)
+
+#if defined(__cplusplus)
+static_assert(sizeof(spark_block_q8_1) == 36, "spark_block_q8_1 must match ggml block_q8_1 (36 bytes)");
+#endif
 
 void quantize_row_q8_1_spark(const float * SPARK_RESTRICT x, spark_block_q8_1 * SPARK_RESTRICT y, int64_t k);
 

@@ -13,9 +13,9 @@
  *      integration, dynamic K adaptation, and MOPD periodic-repetition loop suppression!
  */
 
-#include "../include/spark_q2_mx.h"
-#include "../include/spark_mimo2_mtp.h"
-#include "../include/spark_dgx_runtime.h"
+#include "spark_q2_mx.h"
+#include "spark_mimo2_mtp.h"
+#include "spark_dgx_runtime.h"
 
 #include <cmath>
 #include <cstdio>

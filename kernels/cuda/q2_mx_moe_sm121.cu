@@ -1,34 +1,33 @@
 /*
- * SparkMiMo-Engine: Blackwell GB10 (sm_121) Fused MoE `mul_mat_id` MMVQ & Prefill MMQ Kernels
+ * SparkMiMo-Engine: Blackwell GB10 (sm_121) Fused MoE `mul_mat_id` MMVQ, Prefill MMQ & Tensor-Core Dequant Kernels
  *
  * Tailored specifically for:
  *   - Xiaomi MiMo-V2.6-Flash-MOPD (256 routed experts, top-8 active per token, Q2_MX weights)
- *   - NVIDIA DGX Spark (GB10 sm_121, 6144 CUDA cores, 24 MB L2 cache, 273 GB/s 128GB UMA)
+ *   - NVIDIA DGX Spark (GB10 sm_121a, 6144 CUDA cores, 24 MB L2 cache, 273 GB/s 128GB UMA)
  *
- * Dual Execution Fast-Paths:
- *   1. `spark_q2_mx_mul_mat_id_mmvq_sm121` (Decode & DFlash/MTP Verification, n_tokens = 1..8):
- *      - Groups multiple speculative/concurrent tokens routed to the SAME expert (`expert_id`)
- *        on the fly so each `block_q2_mx` weight block streamed from LPDDR5x UMA is reused in
- *        registers across all matching tokens in the micro-batch!
- *      - Uses `L1::evict_first.L2::evict_first` streaming loads for `Q2_MX` expert weights
- *        and `L2::evict_last` persistent loads for `Q8_1` activations.
- *
- *   2. `spark_q2_mx_mul_mat_mmq_prefill_sm121` (Prompt Prefill / Ultra-Low TTFT, M > 8):
- *      - Tiled multi-token matrix multiplication unpacking `Q2_MX` into shared-memory INT8
- *        tiles once per `TILE_N = 32` prompt tokens and computing 32-token batched `__dp4a`
- *        dot products in parallel, slashing cold-prompt TTFT on long Agent contexts!
+ * Three Complete Execution Paths:
+ *   1. `spark_q2_mx_mul_mat_id_mmvq_sm121_kernel` (Decode & DFlash/MTP Verification, n_tokens = 1..16):
+ *      - CUDA-Graph safe (`needs_sync == false`, zero host-device synchronization!).
+ *      - Dynamically coalesces multiple speculative/concurrent tokens routed to the SAME expert
+ *        so each `block_q2_mx` streamed via `ld.global.cs` (L1+L2 evict-first) is unpacked ONCE
+ *        in registers and multiplied against all matching tokens via hardware `__dp4a`.
+ *   2. `spark_q2_mx_mul_mat_mmq_prefill_sm121_kernel` (Dense / Shared `mul_mat` Prefill):
+ *      - Shared-memory tiled 16x16 multi-token `__dp4a` matrix multiplication.
+ *   3. `spark_dequantize_row_q2_mx_{fp16,bf16,fp32}_cuda` (Plugged into `ggml-cuda/convert.cu`):
+ *      - Enables `ggml_cuda_mul_mat_cublas` and expert-sorted large-batch (`ubatch = 512..2048`)
+ *        cold-prompt prefill to leverage Blackwell 5th-Gen FP16/BF16 Tensor Cores (`cuBLASLt`)!
  */
 
 #include "q2_mx_vecdot_sm121.cuh"
 #include <stdint.h>
 
 #ifdef __CUDACC__
+#include <cuda_bf16.h>
 
 #ifndef WARP_SIZE
 #define WARP_SIZE 32
 #endif
 
-/* Warp-level butterfly sum reduction */
 __device__ __forceinline__ float spark_warp_reduce_sum(float v) {
     #pragma unroll
     for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
@@ -37,26 +36,8 @@ __device__ __forceinline__ float spark_warp_reduce_sum(float v) {
     return v;
 }
 
-/*
- * Fast-Path 1: Fused MoE `mul_mat_id` MMVQ Kernel for Decode & MTP Verification (1..8 tokens)
- *
- * Parameters:
- *   experts_q2       : Base pointer to [n_experts, n_out, n_in / 128] `block_q2_mx` tensor
- *   expert_stride_b  : Byte stride between consecutive experts (`ne02` stride in ggml)
- *   row_stride_b     : Byte stride between consecutive output rows (`ne01` stride in ggml)
- *   acts_q8_1        : Quantized activations [n_tokens, n_act_cols, n_in / 32] `spark_cuda_block_q8_1`
- *   act_tok_stride   : Stride (in blocks) between tokens in `acts_q8_1`
- *   act_exp_stride   : Stride (in blocks) between per-expert inputs (0 if shared input across top-k,
- *                      >0 for `ffn_down_exps` where each top-k slot has its own SwiGLU activation!)
- *   selected_experts : int32_t [n_tokens, top_k] router-selected expert indices (0..255)
- *   dst              : Output float [n_tokens, top_k, n_out]
- *   n_in             : Inner dimension K (divisible by 128)
- *   n_out            : Output rows per expert
- *   n_tokens         : Tokens in micro-batch (1 for pure decode, 6..8 for MTP verification!)
- *   top_k            : Active experts per token (8 for MiMo-V2.6-Flash)
- */
 #define SPARK_MMVQ_WARPS_PER_BLOCK 4
-#define SPARK_MMVQ_MAX_GROUP_SLOTS 16 /* Up to 16 (token, k_slot) pairs sharing one expert */
+#define SPARK_MMVQ_MAX_GROUP_SLOTS 16
 
 __global__ void __launch_bounds__(WARP_SIZE * SPARK_MMVQ_WARPS_PER_BLOCK, 4)
 spark_q2_mx_mul_mat_id_mmvq_sm121_kernel(
@@ -67,38 +48,33 @@ spark_q2_mx_mul_mat_id_mmvq_sm121_kernel(
     size_t                                       act_tok_stride,
     size_t                                       act_exp_stride,
     const int32_t               * SPARK_RESTRICT selected_experts,
+    int                                          ids_stride,      /* ids->nb[1] / sizeof(int32_t) */
     float                       * SPARK_RESTRICT dst,
+    size_t                                       dst_exp_stride,  /* dst->nb[1] / sizeof(float) */
+    size_t                                       dst_tok_stride,  /* dst->nb[2] / sizeof(float) */
     int                                          n_in,
     int                                          n_out,
     int                                          n_tokens,
     int                                          top_k)
 {
-    /*
-     * Grid mapping:
-     *   blockIdx.x  : Output row tile (each warp handles 1 output row -> 4 rows / CTA)
-     *   blockIdx.y  : Flattened dispatch slot `slot_0` in [0 .. n_tokens * top_k - 1]
-     *
-     * Dynamic Expert Coalescing for MTP / Multi-Stream Decode:
-     *   If multiple `(tok, k_idx)` pairs in the micro-batch route to the SAME `expert_id`,
-     *   only the FIRST occurrence (`slot_0`) executes; later duplicates exit immediately in O(1),
-     *   while `slot_0` accumulates ALL matching `(tok, k_idx)` activations in registers using a
-     *   SINGLE LPDDR5x memory stream of that expert's Q2_MX weights!
-     */
     const int total_slots = n_tokens * top_k;
     const int slot_0      = (int)blockIdx.y;
     if (slot_0 >= total_slots) return;
 
-    const int target_expert = selected_experts[slot_0];
+    const int tok_0        = slot_0 / top_k;
+    const int k_0          = slot_0 % top_k;
+    const int target_expert = selected_experts[(size_t)tok_0 * (size_t)ids_stride + k_0];
     if (target_expert < 0) return;
 
-    /* Check if an earlier slot in this micro-batch already claimed `target_expert` */
+    /* Dynamic same-expert coalescing: earlier slot claiming `target_expert` handles all matches */
     for (int prev = 0; prev < slot_0; ++prev) {
-        if (selected_experts[prev] == target_expert) {
-            return; /* Already computed via register reuse by `prev` CTA! */
+        const int p_tok = prev / top_k;
+        const int p_k   = prev % top_k;
+        if (selected_experts[(size_t)p_tok * (size_t)ids_stride + p_k] == target_expert) {
+            return;
         }
     }
 
-    /* Collect all (tok, k_slot) pairs sharing `target_expert` (up to SPARK_MMVQ_MAX_GROUP_SLOTS) */
     __shared__ int s_matched_slots[SPARK_MMVQ_MAX_GROUP_SLOTS];
     __shared__ int s_num_matched;
 
@@ -106,7 +82,9 @@ spark_q2_mx_mul_mat_id_mmvq_sm121_kernel(
     if (tid == 0) {
         int count = 0;
         for (int s = slot_0; s < total_slots && count < SPARK_MMVQ_MAX_GROUP_SLOTS; ++s) {
-            if (selected_experts[s] == target_expert) {
+            const int s_tok = s / top_k;
+            const int s_k   = s % top_k;
+            if (selected_experts[(size_t)s_tok * (size_t)ids_stride + s_k] == target_expert) {
                 s_matched_slots[count++] = s;
             }
         }
@@ -121,8 +99,8 @@ spark_q2_mx_mul_mat_id_mmvq_sm121_kernel(
 
     if (row >= n_out) return;
 
-    const int nb_q2       = n_in / QK_Q2_MX;
-    const int total_subs  = nb_q2 * Q2_MX_NSUB; /* Each sub-block = 32 weights */
+    const int nb_q2      = n_in / QK_Q2_MX;
+    const int total_subs = nb_q2 * Q2_MX_NSUB;
 
     const block_q2_mx * row_weights = reinterpret_cast<const block_q2_mx *>(
         experts_q2 + (size_t)target_expert * expert_stride_b + (size_t)row * row_stride_b
@@ -134,11 +112,6 @@ spark_q2_mx_mul_mat_id_mmvq_sm121_kernel(
         acc_slots[m] = 0.0f;
     }
 
-    /*
-     * 32 lanes per warp stride across 32-element sub-blocks:
-     *   4 consecutive lanes (`lane_id & ~3 .. +3`) read the 4 sub-blocks of ONE 40-byte `block_q2_mx`
-     *   completely coalesced in a single memory sector transaction!
-     */
     for (int sub_global = lane_id; sub_global < total_subs; sub_global += WARP_SIZE) {
         const int b_idx   = sub_global >> 2;
         const int sub_idx = sub_global & 3;
@@ -155,7 +128,6 @@ spark_q2_mx_mul_mat_id_mmvq_sm121_kernel(
         const uint32_t lut     = spark_q2_mx_select_lut_u32((sm_byte >> 6) & 0x03u);
         const float    d_w     = spark_q2_mx_subblock_scale_dev(e_byte, sm_byte);
 
-        /* Unpack 32 x 2-bit weights into 8 x int32_t (`int8x4`) ONCE in registers! */
         const uint32_t lo4 = (uint32_t)(qs_u64 & 0xFFFFFFFFull);
         const uint32_t hi4 = (uint32_t)(qs_u64 >> 32);
         int32_t w_i8x4[8];
@@ -165,7 +137,6 @@ spark_q2_mx_mul_mat_id_mmvq_sm121_kernel(
             w_i8x4[j + 4] = spark_unpack_q2_byte_to_i8x4((hi4 >> (j * 8)) & 0xFFu, lut);
         }
 
-        /* Reuse unpacked `w_i8x4[8]` across ALL tokens routed to `target_expert`! */
         for (int m = 0; m < num_matched; ++m) {
             const int s_flat = s_matched_slots[m];
             const int tok    = s_flat / top_k;
@@ -187,41 +158,37 @@ spark_q2_mx_mul_mat_id_mmvq_sm121_kernel(
         }
     }
 
-    /* Warp reduction and writeback for each matched slot */
     for (int m = 0; m < num_matched; ++m) {
         const float sum_row = spark_warp_reduce_sum(acc_slots[m]);
         if (lane_id == 0) {
             const int s_flat = s_matched_slots[m];
-            dst[(size_t)s_flat * (size_t)n_out + (size_t)row] = sum_row;
+            const int tok    = s_flat / top_k;
+            const int k_slot = s_flat % top_k;
+            dst[(size_t)tok * dst_tok_stride + (size_t)k_slot * dst_exp_stride + (size_t)row] = sum_row;
         }
     }
 }
 
-/*
- * Fast-Path 2: Prompt Prefill Tiled MMQ Kernel for Ultra-Low TTFT (`M` tokens x `N` rows)
- *
- * Used for dense / shared / grouped-expert prefill batches (`n_tokens >= 8`).
- * Tiles `TILE_M = 16` rows x `TILE_N = 16` tokens per CTA using shared memory for `Q8_1`
- * activations so each weight block is unpacked once and multiplied against 16 tokens!
- */
 #define SPARK_MMQ_TILE_ROWS 16
 #define SPARK_MMQ_TILE_TOKS 16
 
 __global__ void __launch_bounds__(256, 2)
 spark_q2_mx_mul_mat_mmq_prefill_sm121_kernel(
-    const block_q2_mx           * SPARK_RESTRICT weights_q2, /* [n_out, n_in / 128] */
-    const spark_cuda_block_q8_1 * SPARK_RESTRICT acts_q8_1,  /* [n_tokens, n_in / 32] */
-    float                       * SPARK_RESTRICT dst,        /* [n_tokens, n_out] */
+    const uint8_t               * SPARK_RESTRICT weights_q2_bytes,
+    size_t                                       row_stride_b,
+    const spark_cuda_block_q8_1 * SPARK_RESTRICT acts_q8_1,
+    float                       * SPARK_RESTRICT dst,
+    size_t                                       dst_col_stride,
     int                                          n_in,
     int                                          n_out,
     int                                          n_tokens)
 {
-    __shared__ int32_t s_act_qs[SPARK_MMQ_TILE_TOKS][32][8]; /* 16 tokens x 32 sub-blocks x 8 int32 */
+    __shared__ int32_t s_act_qs[SPARK_MMQ_TILE_TOKS][32][8];
     __shared__ float   s_act_d [SPARK_MMQ_TILE_TOKS][32];
 
-    const int tid      = (int)threadIdx.x; /* 0..255 (8 warps) */
-    const int warp_id  = tid / WARP_SIZE;  /* 0..7 */
-    const int lane_id  = tid % WARP_SIZE;  /* 0..31 (maps to 32 sub-blocks = 1024 K-elements/step!) */
+    const int tid      = (int)threadIdx.x;
+    const int warp_id  = tid / WARP_SIZE;
+    const int lane_id  = tid % WARP_SIZE;
 
     const int row_base = (int)blockIdx.x * SPARK_MMQ_TILE_ROWS;
     const int tok_base = (int)blockIdx.y * SPARK_MMQ_TILE_TOKS;
@@ -229,7 +196,6 @@ spark_q2_mx_mul_mat_mmq_prefill_sm121_kernel(
     const int nb_q2      = n_in / QK_Q2_MX;
     const int total_subs = nb_q2 * Q2_MX_NSUB;
 
-    /* Each warp computes 2 output rows across up to 16 prompt tokens = 32 FP32 accumulators/thread */
     float acc[2][SPARK_MMQ_TILE_TOKS];
     #pragma unroll
     for (int r = 0; r < 2; ++r) {
@@ -240,7 +206,6 @@ spark_q2_mx_mul_mat_mmq_prefill_sm121_kernel(
     }
 
     for (int k_sub_base = 0; k_sub_base < total_subs; k_sub_base += 32) {
-        /* Coalesced cooperative load of 16 tokens x 32 Q8_1 blocks into shared memory */
         for (int idx = tid; idx < SPARK_MMQ_TILE_TOKS * 32; idx += 256) {
             const int t_local = idx / 32;
             const int s_local = idx % 32;
@@ -273,7 +238,10 @@ spark_q2_mx_mul_mat_mmq_prefill_sm121_kernel(
             for (int r = 0; r < 2; ++r) {
                 const int row_g = row_base + warp_id * 2 + r;
                 if (row_g < n_out) {
-                    const block_q2_mx * bq2 = &weights_q2[(size_t)row_g * (size_t)nb_q2 + b_idx];
+                    const block_q2_mx * row_ptr = reinterpret_cast<const block_q2_mx *>(
+                        weights_q2_bytes + (size_t)row_g * row_stride_b
+                    );
+                    const block_q2_mx * bq2 = &row_ptr[b_idx];
                     const uint64_t qs_u64 = spark_ld_stream_u64(
                         reinterpret_cast<const uint64_t *>(bq2->qs) + sub_idx
                     );
@@ -308,7 +276,6 @@ spark_q2_mx_mul_mat_mmq_prefill_sm121_kernel(
         __syncthreads();
     }
 
-    /* Reduce across 32 lanes per warp and store output tile */
     #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const int row_g = row_base + warp_id * 2 + r;
@@ -318,7 +285,7 @@ spark_q2_mx_mul_mat_mmq_prefill_sm121_kernel(
                 if (tok_g < n_tokens) {
                     const float sum_val = spark_warp_reduce_sum(acc[r][t]);
                     if (lane_id == 0) {
-                        dst[(size_t)tok_g * (size_t)n_out + (size_t)row_g] = sum_val;
+                        dst[(size_t)tok_g * dst_col_stride + (size_t)row_g] = sum_val;
                     }
                 }
             }
@@ -326,21 +293,95 @@ spark_q2_mx_mul_mat_mmq_prefill_sm121_kernel(
     }
 }
 
-/* Host C-API launchers wired into ggml-cuda backend (`ggml_cuda_op_mul_mat` / `mul_mat_id`) */
+/*
+ * Path 3: Fast GPU Dequantize Kernel for `ggml-cuda/convert.cu` (`to_fp16_cuda_t` / `to_bf16_cuda_t` / `to_fp32_cuda_t`)
+ *   1 warp (32 lanes) unpacks 1 `block_q2_mx` (128 weights = 4 elements per thread) directly
+ *   into FP16 / BF16 / FP32 for Blackwell 5th-Gen Tensor Core `cuBLASLt` large-batch prefill!
+ */
+template <typename dst_t>
+__device__ __forceinline__ dst_t spark_cast_val(float v);
+
+template <>
+__device__ __forceinline__ float spark_cast_val<float>(float v) { return v; }
+
+template <>
+__device__ __forceinline__ half spark_cast_val<half>(float v) { return __float2half(v); }
+
+template <>
+__device__ __forceinline__ __nv_bfloat16 spark_cast_val<__nv_bfloat16>(float v) { return __float2bfloat16(v); }
+
+template <typename dst_t>
+__global__ void spark_dequantize_q2_mx_kernel(
+    const block_q2_mx * SPARK_RESTRICT x,
+    dst_t             * SPARK_RESTRICT y,
+    int64_t                            nb_blocks)
+{
+    const int64_t b = (int64_t)blockIdx.x * blockDim.y + threadIdx.y;
+    if (b >= nb_blocks) return;
+
+    const int lane = (int)threadIdx.x; /* 0..31 -> 32 packed bytes in block_q2_mx.qs[32]! */
+    const int sub  = lane >> 3;        /* 0..3 (each 8 bytes = 1 sub-block of 32 weights) */
+
+    const uint8_t p_byte  = x[b].qs[lane];
+    const uint8_t e_byte  = x[b].e[sub];
+    const uint8_t sm_byte = x[b].sm[sub];
+
+    const uint32_t lut = spark_q2_mx_select_lut_u32((sm_byte >> 6) & 0x03u);
+    const float    d   = spark_q2_mx_subblock_scale_dev(e_byte, sm_byte);
+    const int32_t  w4  = spark_unpack_q2_byte_to_i8x4((uint32_t)p_byte, lut);
+
+    dst_t * out4 = y + b * QK_Q2_MX + (int64_t)lane * 4;
+    out4[0] = spark_cast_val<dst_t>((float)((int8_t)((w4 >>  0) & 0xFF)) * d);
+    out4[1] = spark_cast_val<dst_t>((float)((int8_t)((w4 >>  8) & 0xFF)) * d);
+    out4[2] = spark_cast_val<dst_t>((float)((int8_t)((w4 >> 16) & 0xFF)) * d);
+    out4[3] = spark_cast_val<dst_t>((float)((int8_t)((w4 >> 24) & 0xFF)) * d);
+}
+
+extern "C" void spark_dequantize_row_q2_mx_fp32_cuda(const void * vx, float * y, int64_t k, cudaStream_t stream) {
+    const int64_t nb = k / QK_Q2_MX;
+    const dim3 block(32, 8, 1);
+    const dim3 grid((unsigned int)((nb + 7) / 8), 1, 1);
+    spark_dequantize_q2_mx_kernel<float><<<grid, block, 0, stream>>>(
+        static_cast<const block_q2_mx *>(vx), y, nb
+    );
+}
+
+extern "C" void spark_dequantize_row_q2_mx_fp16_cuda(const void * vx, half * y, int64_t k, cudaStream_t stream) {
+    const int64_t nb = k / QK_Q2_MX;
+    const dim3 block(32, 8, 1);
+    const dim3 grid((unsigned int)((nb + 7) / 8), 1, 1);
+    spark_dequantize_q2_mx_kernel<half><<<grid, block, 0, stream>>>(
+        static_cast<const block_q2_mx *>(vx), y, nb
+    );
+}
+
+extern "C" void spark_dequantize_row_q2_mx_bf16_cuda(const void * vx, __nv_bfloat16 * y, int64_t k, cudaStream_t stream) {
+    const int64_t nb = k / QK_Q2_MX;
+    const dim3 block(32, 8, 1);
+    const dim3 grid((unsigned int)((nb + 7) / 8), 1, 1);
+    spark_dequantize_q2_mx_kernel<__nv_bfloat16><<<grid, block, 0, stream>>>(
+        static_cast<const block_q2_mx *>(vx), y, nb
+    );
+}
+
+/* Host C-API launchers wired into ggml-cuda backend (`ggml_cuda_mul_mat` / `ggml_cuda_mul_mat_id`) */
 extern "C" void spark_cuda_launch_q2_mx_mul_mat_id(
-    const void  * experts_q2,
-    size_t        expert_stride_b,
-    size_t        row_stride_b,
-    const void  * acts_q8_1,
-    size_t        act_tok_stride,
-    size_t        act_exp_stride,
+    const void    * experts_q2,
+    size_t          expert_stride_b,
+    size_t          row_stride_b,
+    const void    * acts_q8_1,
+    size_t          act_tok_stride,
+    size_t          act_exp_stride,
     const int32_t * selected_experts,
-    float       * dst,
-    int           n_in,
-    int           n_out,
-    int           n_tokens,
-    int           top_k,
-    cudaStream_t  stream)
+    int             ids_stride,
+    float         * dst,
+    size_t          dst_exp_stride,
+    size_t          dst_tok_stride,
+    int             n_in,
+    int             n_out,
+    int             n_tokens,
+    int             top_k,
+    cudaStream_t    stream)
 {
     const dim3 block(WARP_SIZE * SPARK_MMVQ_WARPS_PER_BLOCK, 1, 1);
     const dim3 grid(
@@ -349,14 +390,17 @@ extern "C" void spark_cuda_launch_q2_mx_mul_mat_id(
         1
     );
     spark_q2_mx_mul_mat_id_mmvq_sm121_kernel<<<grid, block, 0, stream>>>(
-         static_cast<const uint8_t *>(experts_q2),
+        static_cast<const uint8_t *>(experts_q2),
         expert_stride_b,
         row_stride_b,
         static_cast<const spark_cuda_block_q8_1 *>(acts_q8_1),
         act_tok_stride,
         act_exp_stride,
         selected_experts,
+        ids_stride,
         dst,
+        dst_exp_stride,
+        dst_tok_stride,
         n_in,
         n_out,
         n_tokens,
@@ -366,8 +410,10 @@ extern "C" void spark_cuda_launch_q2_mx_mul_mat_id(
 
 extern "C" void spark_cuda_launch_q2_mx_mmq_prefill(
     const void * weights_q2,
+    size_t       row_stride_b,
     const void * acts_q8_1,
     float      * dst,
+    size_t       dst_col_stride,
     int          n_in,
     int          n_out,
     int          n_tokens,
@@ -380,9 +426,11 @@ extern "C" void spark_cuda_launch_q2_mx_mmq_prefill(
         1
     );
     spark_q2_mx_mul_mat_mmq_prefill_sm121_kernel<<<grid, block, 0, stream>>>(
-        static_cast<const block_q2_mx *>(weights_q2),
+        static_cast<const uint8_t *>(weights_q2),
+        row_stride_b,
         static_cast<const spark_cuda_block_q8_1 *>(acts_q8_1),
         dst,
+        dst_col_stride,
         n_in,
         n_out,
         n_tokens

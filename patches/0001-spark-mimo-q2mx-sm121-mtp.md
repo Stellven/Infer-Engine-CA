@@ -1,100 +1,53 @@
 # SparkMiMo-Engine: `llama.cpp` Deep Customization Patch Specification (`0001-spark-mimo-q2mx-sm121-mtp`)
 
-This document specifies the exact `ggml` / `ggml-cuda` / `mimo2-iswa` integration hooks automated by [`scripts/integrate_llamacpp.py`](../scripts/integrate_llamacpp.py) and where to place the type-trait / CUDA dispatch entries when targeting custom `llama.cpp` forks.
+Verified line-by-line against upstream `ggml-org/llama.cpp` commit **`ee3a81919c06e80d264a0d5ce3b5df6e5f49d722`** (`v1.1.1+`). All 18 hooks below are **100% automated and idempotently installed** by [`scripts/integrate_llamacpp.py`](../scripts/integrate_llamacpp.py).
 
 ---
 
-## 1. Custom GGUF Quantization Type Registration (`GGML_TYPE_Q2_MX = 41`)
+## 1. Dynamic GGUF Quantization Type Registration (`GGML_TYPE_Q2_MX = 44`)
 
 ### A. `ggml/include/ggml.h`
 ```c
-        GGML_TYPE_MXFP4   = 39,
-        GGML_TYPE_NVFP4   = 40,
-        /* === SPARK_MIMO_Q2_MX_BEGIN === */
-        GGML_TYPE_Q2_MX   = 41, /* SparkMiMo 2-bit Microscaling (block=128, 40B, sm_121) */
-        /* === SPARK_MIMO_Q2_MX_END === */
-        GGML_TYPE_COUNT   = 42,
+        GGML_TYPE_MXFP4   = 39, // MXFP4 (1 block)
+        GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
+        GGML_TYPE_Q1_0    = 41,
+        GGML_TYPE_Q2_0    = 42,
+        GGML_TYPE_F8_E4M3 = 43,
+        /* === SPARK_MIMO_BEGIN:ggml_h_enum === */
+        GGML_TYPE_Q2_MX   = 44, // SparkMiMo 2-bit Microscaling (block=128, 40B, sm_121)
+        GGML_TYPE_COUNT   = 45,
+        /* === SPARK_MIMO_END:ggml_h_enum === */
 ```
 
-### B. `ggml/src/ggml.c` (`type_traits` Table)
-```c
-    [GGML_TYPE_Q2_MX] = {
-        .type_name                = "q2_mx",
-        .blck_size                = QK_Q2_MX,              /* 128 */
-        .type_size                = sizeof(block_q2_mx),   /*  40 bytes (2.50 bpw, alignas(8)) */
-        .is_quantized             = true,
-        .to_float                 = (ggml_to_float_t) dequantize_row_q2_mx,
-        .from_float_ref           = (ggml_from_float_t) quantize_row_q2_mx_ref,
-    },
-```
-And in `ggml/src/ggml-cpu/ggml-cpu.c` (`type_traits_cpu`):
-```c
-    [GGML_TYPE_Q2_MX] = {
-        .from_float               = (ggml_from_float_t) quantize_row_q2_mx_ref,
-        .vec_dot                  = ggml_vec_dot_q2_mx_q8_1,
-        .vec_dot_type             = GGML_TYPE_Q8_1,
-        .nrows                    = 1,
-    },
-```
+### B. `ggml/src/ggml.c` (`type_traits`) & `ggml/src/ggml-cpu/ggml-cpu.c` (`type_traits_cpu`)
+- Registers `blck_size = 128`, `type_size = 40` (`2.50 bpw`, `alignas(8)`), `dequantize_row_q2_mx`, `quantize_row_q2_mx_ref`, and Grace ARMv9.2 NEON SDOT `ggml_vec_dot_q2_mx_q8_1` (`vec_dot_type = GGML_TYPE_Q8_1`, exact 36-byte `block_q8_1` parity).
 
 ---
 
-## 2. Blackwell GB10 (`sm_121`) `mul_mat_id` & `mul_mat` Fast-Path Dispatch
+## 2. Automated Blackwell GB10 (`sm_121a`) CUDA Full-Path Wiring
 
-In `ggml/src/ggml-cuda/ggml-cuda.cu` inside `ggml_cuda_mul_mat` / `ggml_cuda_mul_mat_id`:
-
-```cpp
-if (src0->type == GGML_TYPE_Q2_MX) {
-    // Decode & DFlash/MTP Verification fast-path (1..8 tokens -> dynamic same-expert coalescing + L2 evict_first)
-    if (ids != nullptr && src1->ne[1] <= 8) {
-        spark_cuda_launch_q2_mx_mul_mat_id(
-            src0->data, src0->nb[2], src0->nb[1],
-            src1_q8_1_dev, act_tok_stride, act_exp_stride,
-            (const int32_t *) ids->data, (float *) dst->data,
-            (int) src0->ne[0], (int) src0->ne[1],
-            (int) ids->ne[1], (int) ids->ne[0], stream);
-        return;
-    }
-    // Cold-prompt Prefill fast-path (M > 8 -> shared-memory tiled MMQ for minimum TTFT)
-    if (ids == nullptr && src1->ne[1] > 8) {
-        spark_cuda_launch_q2_mx_mmq_prefill(
-            src0->data, src1_q8_1_dev, (float *) dst->data,
-            (int) src0->ne[0], (int) src0->ne[1], (int) src1->ne[1], stream);
-        return;
-    }
-}
-```
+1. **`ggml/src/ggml-cuda/ggml-cuda.cu` (`ggml_backend_cuda_buffer_type_supports_op`)**:
+   - Adds `case GGML_TYPE_Q2_MX:` so `-ngl 999` offloads all 47 × 256 routed MoE expert tensors onto the Blackwell GB10 GPU.
+2. **`ggml/src/ggml-cuda/ggml-cuda.cu` (`ggml_cuda_mul_mat_id_needs_sync` & `ggml_cuda_mul_mat_id`)**:
+   - Returns `needs_sync = false` for `GGML_TYPE_Q2_MX` (`dst->ne[2] <= 16`), unlocking **full CUDA Graph capture and replay** across all 47 MoE layers during decode and 6-token DFlash verification!
+   - Dispatches `M <= 16` directly to `spark_cuda_launch_q2_mx_mul_mat_id` (4-instruction `prmt.b32 + __dp4a` + `ld.global.cs` L1/L2 evict-first streaming + dynamic same-expert token coalescing).
+3. **`ggml/src/ggml-cuda/convert.cu` (`ggml_get_to_bf16_cuda`, `ggml_get_to_fp16_cuda`, `ggml_get_to_fp32_cuda`)**:
+   - Registers `spark_dequantize_row_q2_mx_{bf16,fp16,fp32}_cuda` so large cold-prompt prefill batches (`M > 16`, e.g., `ubatch = 1024`) automatically execute on **Blackwell 5th-Gen FP16/BF16 Tensor Cores (`cuBLASLt`)** for minimal TTFT!
 
 ---
 
-## 3. MiMo-V2.6-Flash Asymmetric `192/128` + Learnable Sink FlashAttention Hook
+## 3. Native Device-Buffer DFlash + N-Gram Cascaded Speculative Decoding
 
-In `ggml/src/ggml-cuda/fattn.cu` inside `ggml_cuda_flash_attn_ext`:
-
-```cpp
-// Specialized GB10 sm_121 fast-path for MiMo-V2.6-Flash (DK=192, DV=128, GQA 64/8, SWA=128 + sinks)
-if (Q->ne[0] == 192 && V->ne[0] == 128 && Q->ne[1] <= 8) {
-    const float * sinks_ptr = (sinks != nullptr) ? (const float *) sinks->data : nullptr;
-    if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
-        spark_cuda_launch_mimo2_fattn_fp16kv(
-            (const float *) Q->data, K->data, V->data, sinks_ptr, (float *) dst->data,
-            (int) Q->ne[1], (int) K->ne[1], q_pos_base,
-            (int) Q->ne[2], (int) K->ne[2], swa_window, scale, stream);
-        return;
-    } else if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) {
-        spark_cuda_launch_mimo2_fattn_q8kv(
-            (const float *) Q->data, K->data, V->data, sinks_ptr, (float *) dst->data,
-            (int) Q->ne[1], (int) K->ne[1], q_pos_base,
-            (int) Q->ne[2], (int) K->ne[2], swa_window, scale, stream);
-        return;
-    }
-}
-```
+- Leverages upstream `LLM_ARCH_DFLASH` with `LLAMA_DFLASH_DEV=1` (zero host-copy hidden-state injection on GB10) via:
+  ```bash
+  --spec-type draft-dflash,ngram-mod \
+  --model-draft MiMo-V2.6-Flash-MOPD-Q2_MX-Spark-DFlash-MTP.gguf \
+  --gpu-layers-draft all \
+  --spec-draft-n-max 6 --spec-draft-n-min 2 --spec-draft-p-min 0.72
+  ```
 
 ---
 
-## 4. DGX Spark UMA Zero-Duplicate-Page-Cache GGUF Reader Hook
+## 4. Dual-Insurance Fallback Mode (`--mode native_2bit`)
 
-In `src/llama-model-loader.cpp` when `--no-mmap` (`use_mmap == false`) is active on Linux UMA:
-- Replace buffered `fread()` tensor loads with `spark_uma_pread_evict_pagecache(fd, dst_ptr, tensor_bytes, file_offset)` so Linux Page Cache never retains a duplicate 94.3 GiB copy of `MiMo-V2.6-Flash-MOPD-Q2_MX-Spark.gguf` in the shared 128 GB LPDDR5x memory pool.
-- After allocating the ISWA 39-layer `SWA=128` KV cache buffer (`~13.0 MiB`), invoke `spark_gb10_pin_l2_window(swa_kv_dev_ptr, swa_kv_bytes, 16 * 1024 * 1024, main_cuda_stream)` to lock all 39 SWA KV caches inside GB10's 24 MB L2 SRAM.
+- Passing `--mode native_2bit` to `scripts/integrate_llamacpp.py` (or `SPARK_QUANT_MODE=native_2bit ./scripts/run_all_on_dgx_spark.sh`) skips all `ggml_type` enum edits while keeping the DGX Spark UMA Zero-Page-Cache loader and Grace `Cortex-X925` P-core pinning active, allowing instant execution of pre-quantized upstream `Q2_K_S` / `IQ2` GGUFs on any future `llama.cpp` commit.

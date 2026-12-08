@@ -2,7 +2,7 @@
  * SparkMiMo-Engine: Implementation of Cascaded DFlash (5-Layer MTP) + Agent Lookup Speculative Engine
  */
 
-#include "../../include/spark_mimo2_mtp.h"
+#include "spark_mimo2_mtp.h"
 #include <algorithm>
 #include <cstring>
 

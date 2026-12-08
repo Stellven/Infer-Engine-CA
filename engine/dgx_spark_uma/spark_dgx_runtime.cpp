@@ -6,7 +6,7 @@
 #define _GNU_SOURCE
 #endif
 
-#include "../../include/spark_dgx_runtime.h"
+#include "spark_dgx_runtime.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

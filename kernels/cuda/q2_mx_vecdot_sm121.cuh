@@ -14,7 +14,7 @@
  *      Reconstructs 2^(e - 127) * (m_q + 1) / 2048 via integer IEEE-754 exponent bit-shift.
  */
 
-#include "../../include/spark_q2_mx.h"
+#include "spark_q2_mx.h"
 
 #ifdef __CUDACC__
 #include <cuda_runtime.h>

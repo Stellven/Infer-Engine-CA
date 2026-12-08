@@ -17,8 +17,8 @@
  *       HuggingFace `.safetensors` direct converter runs at native 20-core C++ speed!
  */
 
-#include "../../include/spark_q2_mx.h"
-#include "../../include/spark_dgx_runtime.h"
+#include "spark_q2_mx.h"
+#include "spark_dgx_runtime.h"
 
 #include <cstdio>
 #include <cstdlib>

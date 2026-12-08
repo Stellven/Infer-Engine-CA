@@ -10,7 +10,7 @@
  *      Cortex-X925 / Cortex-A725 cores (with portable scalar fallback on x86/Windows).
  */
 
-#include "../../include/spark_q2_mx.h"
+#include "spark_q2_mx.h"
 #include <float.h>
 #include <assert.h>
 
@@ -295,8 +295,8 @@ void quantize_row_q8_1_spark(const float * SPARK_RESTRICT x, spark_block_q8_1 * 
             if (a > amax) amax = a;
         }
         if (amax == 0.0f) {
-            y[b].d = 0.0f;
-            y[b].s = 0.0f;
+            y[b].d = 0u;
+            y[b].s = 0u;
             memset(y[b].qs, 0, QK_MXFP4_MICRO);
             continue;
         }
@@ -310,8 +310,8 @@ void quantize_row_q8_1_spark(const float * SPARK_RESTRICT x, spark_block_q8_1 * 
             y[b].qs[i] = (int8_t)v;
             sumi += v;
         }
-        y[b].d = d;
-        y[b].s = d * (float)sumi;
+        y[b].d = spark_fp32_to_fp16(d);
+        y[b].s = spark_fp32_to_fp16(d * (float)sumi);
     }
 }
 
@@ -350,7 +350,7 @@ void ggml_vec_dot_q2_mx_q8_1(
     for (int b = 0; b < nb; ++b) {
         for (int sub = 0; sub < Q2_MX_NSUB; ++sub) {
             const spark_block_q8_1 * y_sub = &y[b * Q2_MX_NSUB + sub];
-            const float d_comb = spark_q2_mx_subblock_scale(x[b].e[sub], x[b].sm[sub]) * y_sub->d;
+            const float d_comb = spark_q2_mx_subblock_scale(x[b].e[sub], x[b].sm[sub]) * spark_fp16_to_fp32(y_sub->d);
             const uint8_t cb_id = spark_q2_mx_get_cb(x[b].sm[sub]);
 
             /* Load 4-byte codebook into low 4 lanes of int8x16_t register for TBL1 lookup */
@@ -391,7 +391,7 @@ void ggml_vec_dot_q2_mx_q8_1(
     for (int b = 0; b < nb; ++b) {
         for (int sub = 0; sub < Q2_MX_NSUB; ++sub) {
             const spark_block_q8_1 * y_sub = &y[b * Q2_MX_NSUB + sub];
-            const float d_comb = spark_q2_mx_subblock_scale(x[b].e[sub], x[b].sm[sub]) * y_sub->d;
+            const float d_comb = spark_q2_mx_subblock_scale(x[b].e[sub], x[b].sm[sub]) * spark_fp16_to_fp32(y_sub->d);
             const int8_t * lut = SPARK_Q2_MX_CODEBOOKS[spark_q2_mx_get_cb(x[b].sm[sub])];
             const uint8_t * qs = &x[b].qs[sub * 8];
             const int8_t  * aq = y_sub->qs;
