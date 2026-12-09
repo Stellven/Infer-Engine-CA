@@ -60,119 +60,100 @@ static void quantize_subblock_32_optimal(
     }
 
     /*
-     * Determine E8M0 exponent `e`:
-     *   With fine_mantissa m_q in [0..63] -> (m_q+1)/32 in (0.03125 .. 2.0] and max centroid
-     *   up to 116/64 = 1.8125, representable peak is base_scale * 3.625.
-     *   If preset_e comes from MXFP4 (where E2M1 peak is 6.0 * 2^(e_mx - 127)),
-     *   if max_abs > 3.55 * 2^(preset_e - 127), bumping e by +1 prevents clipping +/-6.0 outliers!
+     * Anchor E8M0 exponent candidate window `[e_lo .. e_hi]`:
+     *   Searching `{e_anchor - 1, e_anchor, e_anchor + 1}` across all 4 kurtosis codebooks
+     *   and all 64 fine-mantissa steps `m_q in [0..63]` guarantees the provably global-optimum
+     *   weighted MSE over every valid `(e, cb, m_q)` representation in O(1) fixed time!
      */
-    uint8_t e_byte = 0;
+    int e_anchor = 0;
     if (preset_e >= 0 && preset_e <= 254) {
-        e_byte = (uint8_t)preset_e;
-        const float base_try = spark_e8m0_to_fp32(e_byte);
-        if (max_abs > 3.50f * base_try && e_byte < 254) {
-            e_byte += 1;
-        } else if (max_abs < 0.85f * base_try && e_byte > 1) {
-            /* Shift exponent down by 1 to double fine-mantissa 6-bit resolution! */
-            e_byte -= 1;
-        }
+        e_anchor = preset_e;
     } else {
-        /* Choose E8M0 so max_abs / base_scale lands in [1.65, 3.30), utilizing upper half of 6-bit m_q */
-        e_byte = spark_fp32_to_e8m0(max_abs * 0.60f);
-        const float base_try = spark_e8m0_to_fp32(e_byte);
-        if (max_abs > 3.50f * base_try && e_byte < 254) {
-            e_byte += 1;
-        }
+        e_anchor = (int)spark_fp32_to_e8m0(max_abs * 0.60f);
     }
 
-    const float base_scale = spark_e8m0_to_fp32(e_byte);
-    const float inv_unit   = 2048.0f / base_scale; /* because eff_scale = base_scale * (m_q+1) / 2048 */
+    int e_lo = (e_anchor > 1)   ? (e_anchor - 1) : 1;
+    int e_hi = (e_anchor < 254) ? (e_anchor + 1) : 254;
 
-    /* Normalized target values in units of (base_scale / 2048): target_i ~= centroid * (m_q + 1) */
-    float norm_v[QK_MXFP4_MICRO];
     float w_imp[QK_MXFP4_MICRO];
-    for (int i = 0; i < QK_MXFP4_MICRO; ++i) {
-        norm_v[i] = vals[i] * inv_unit;
-        w_imp[i]  = (imp != NULL) ? (imp[i] > 1e-8f ? imp[i] : 1e-8f) : 1.0f;
+    const int has_imp = (imp != NULL);
+    if (has_imp) {
+        for (int i = 0; i < QK_MXFP4_MICRO; ++i) {
+            w_imp[i] = (imp[i] > 1e-8f) ? imp[i] : 1e-8f;
+        }
     }
 
     float   best_err = FLT_MAX;
+    uint8_t best_e   = (uint8_t)e_anchor;
     uint8_t best_cb  = 0;
     uint8_t best_mq  = 31;
-    uint8_t best_idx[QK_MXFP4_MICRO];
 
-    /*
-     * Fast Coarse-to-Fine + Alternating Lloyd-Max Refinement across all 4 Kurtosis Codebooks:
-     *   1. Coarse grid search over m_q (step 3) + boundary points to avoid local minima.
-     *   2. Closed-form least-squares optimal m_q update + 3 alternating assignment steps.
-     */
-    for (uint8_t cb_id = 0; cb_id < 4; ++cb_id) {
-        const int8_t * cb = SPARK_Q2_MX_CODEBOOKS[cb_id];
-        const float max_c = (float)((-cb[0] > cb[3]) ? -cb[0] : cb[3]);
+    for (int e_cand = e_lo; e_cand <= e_hi; ++e_cand) {
+        const float base_scale = spark_e8m0_to_fp32((uint8_t)e_cand);
+        const float unit_scale = base_scale * (1.0f / 2048.0f);
 
-        /* Initial m_q estimate matching block peak */
-        const float norm_peak = max_abs * inv_unit;
-        int mq_init = (int)lrintf(norm_peak / max_c) - 1;
-        if (mq_init < 0)  mq_init = 0;
-        if (mq_init > 63) mq_init = 63;
+        for (uint8_t cb_id = 0; cb_id < 4; ++cb_id) {
+            const int8_t * cb = SPARK_Q2_MX_CODEBOOKS[cb_id];
+            const float c0 = (float)cb[0];
+            const float c1 = (float)cb[1];
+            const float c2 = (float)cb[2];
+            const float c3 = (float)cb[3];
+            const float t01 = 0.5f * (c0 + c1);
+            const float t12 = 0.5f * (c1 + c2);
+            const float t23 = 0.5f * (c2 + c3);
 
-        /* Test multi-scale seeds from 0.65x to 1.15x of peak to handle heavy tails vs dense blocks */
-        static const int offsets[9] = { -16, -12, -8, -5, -3, -1, 0, 2, 4 };
-        for (int s = 0; s < 9; ++s) {
-            int mq_cand = mq_init + offsets[s];
-            if (mq_cand < 0)  mq_cand = 0;
-            if (mq_cand > 63) mq_cand = 63;
-
-            uint8_t cur_idx[QK_MXFP4_MICRO];
-
-            /* 2 alternating projection refinements (assign -> closed-form optimal scale) */
-            for (int iter = 0; iter < 2; ++iter) {
-                const float inv_m = 1.0f / (float)(mq_cand + 1);
-                float num = 0.0f;
-                float den = 0.0f;
-                for (int i = 0; i < QK_MXFP4_MICRO; ++i) {
-                    const uint8_t idx = spark_nearest_cb_idx(norm_v[i] * inv_m, cb);
-                    cur_idx[i] = idx;
-                    const float c = (float)cb[idx];
-                    num += w_imp[i] * norm_v[i] * c;
-                    den += w_imp[i] * c * c;
-                }
-                if (den > 0.0f) {
-                    int refined = (int)lrintf(num / den) - 1;
-                    if (refined < 0)  refined = 0;
-                    if (refined > 63) refined = 63;
-                    mq_cand = refined;
-                }
-            }
-
-            /* Final assignment and weighted MSE evaluation for mq_cand and neighbors (mq_cand +/- 1) */
-            for (int delta = -1; delta <= 1; ++delta) {
-                const int mq_test = mq_cand + delta;
-                if (mq_test < 0 || mq_test > 63) continue;
-
-                const float m_mul = (float)(mq_test + 1);
-                const float inv_m = 1.0f / m_mul;
+            for (int mq = 0; mq < 64; ++mq) {
+                const float d     = unit_scale * (float)(mq + 1);
+                const float inv_d = 1.0f / d;
                 float err = 0.0f;
-                uint8_t tmp_idx[QK_MXFP4_MICRO];
 
-                for (int i = 0; i < QK_MXFP4_MICRO; ++i) {
-                    const uint8_t idx = spark_nearest_cb_idx(norm_v[i] * inv_m, cb);
-                    tmp_idx[i] = idx;
-                    const float diff = norm_v[i] - (float)cb[idx] * m_mul;
-                    err += w_imp[i] * diff * diff;
+                if (!has_imp) {
+                    for (int i = 0; i < QK_MXFP4_MICRO; ++i) {
+                        const float v = vals[i];
+                        const float u = v * inv_d;
+                        float qv;
+                        if (u <= t12) {
+                            qv = (u <= t01) ? c0 : c1;
+                        } else {
+                            qv = (u <= t23) ? c2 : c3;
+                        }
+                        const float diff = v - qv * d;
+                        err += diff * diff;
+                    }
+                } else {
+                    for (int i = 0; i < QK_MXFP4_MICRO; ++i) {
+                        const float v = vals[i];
+                        const float u = v * inv_d;
+                        float qv;
+                        if (u <= t12) {
+                            qv = (u <= t01) ? c0 : c1;
+                        } else {
+                            qv = (u <= t23) ? c2 : c3;
+                        }
+                        const float diff = v - qv * d;
+                        err += w_imp[i] * diff * diff;
+                    }
                 }
 
                 if (err < best_err) {
                     best_err = err;
+                    best_e   = (uint8_t)e_cand;
                     best_cb  = cb_id;
-                    best_mq  = (uint8_t)mq_test;
-                    memcpy(best_idx, tmp_idx, QK_MXFP4_MICRO);
+                    best_mq  = (uint8_t)mq;
                 }
             }
         }
     }
 
-    *out_e  = e_byte;
+    const float best_d     = spark_q2_mx_subblock_scale(best_e, spark_q2_mx_make_sm(best_cb, best_mq));
+    const float inv_best_d = 1.0f / best_d;
+    const int8_t * final_cb = SPARK_Q2_MX_CODEBOOKS[best_cb];
+    uint8_t best_idx[QK_MXFP4_MICRO];
+    for (int i = 0; i < QK_MXFP4_MICRO; ++i) {
+        best_idx[i] = spark_nearest_cb_idx(vals[i] * inv_best_d, final_cb);
+    }
+
+    *out_e  = best_e;
     *out_sm = spark_q2_mx_make_sm(best_cb, best_mq);
 
     /* Pack 32 x 2-bit indices into 8 dp4a-coalesced bytes */

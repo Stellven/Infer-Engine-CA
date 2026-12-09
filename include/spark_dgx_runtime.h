@@ -27,6 +27,12 @@
 extern "C" {
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SPARK_RT_API __attribute__((visibility("default")))
+#else
+#define SPARK_RT_API
+#endif
+
 typedef struct spark_uma_mem_stats {
     uint64_t mem_total_bytes;
     uint64_t mem_available_bytes;
@@ -39,37 +45,37 @@ typedef struct spark_uma_mem_stats {
 } spark_uma_mem_stats;
 
 /* Query DGX OS /proc/meminfo, Grace ARMv9 CPU topology, and GB10 sm_121 attributes */
-int spark_query_dgx_spark_system(spark_uma_mem_stats * out_stats);
+SPARK_RT_API int spark_query_dgx_spark_system(spark_uma_mem_stats * out_stats);
 
 /*
  * Read `size` bytes from `fd` at `offset` into `dst` (host or unified CUDA pointer) while
  * evicting clean file pages from Linux Page Cache every 64 MiB via `POSIX_FADV_DONTNEED`.
  * Returns 0 on success, <0 on I/O error.
  */
-int spark_uma_pread_evict_pagecache(int fd, void * dst, size_t size, uint64_t offset);
+SPARK_RT_API int spark_uma_pread_evict_pagecache(int fd, void * dst, size_t size, uint64_t offset);
 
 /* Evict entire file range `[offset, offset + size)` from Linux Page Cache on DGX OS */
-int spark_uma_evict_file_range(int fd, uint64_t offset, size_t size);
+SPARK_RT_API int spark_uma_evict_file_range(int fd, uint64_t offset, size_t size);
 
 /*
  * Pin current process / worker thread pool strictly to the 10 x Arm Cortex-X925 P-cores
  * on NVIDIA Grace (GB10). Returns number of pinned P-cores (>0 on success, 0 if skipped).
  */
-int spark_grace_pin_cortex_x925(int verbose);
+SPARK_RT_API int spark_grace_pin_cortex_x925(int verbose);
 
 /*
  * Reserve `persist_bytes` (default 16 MiB out of GB10's 24 MiB L2) and attach a persisting
  * L2 access-policy window to `device_ptr` (e.g., ISWA 39x128 SWA KV cache buffer) on `stream`.
- * `stream` is passed as `void *` (`cudaStream_t`) so non-CUDA translation units compile cleanly.
+ * Safe during CUDA Graph capture (no-ops cleanly if stream is actively capturing).
  */
-int spark_gb10_pin_l2_window(
+SPARK_RT_API int spark_gb10_pin_l2_window(
     void * device_ptr,
     size_t num_bytes,
     size_t persist_pool_bytes,
     void * opaque_stream);
 
 /* One-call runtime initialization invoked at `llama-server` / `spark-mimo-server` startup */
-int spark_dgx_runtime_init(size_t expected_model_bytes, int verbose);
+SPARK_RT_API int spark_dgx_runtime_init(size_t expected_model_bytes, int verbose);
 
 #ifdef __cplusplus
 }

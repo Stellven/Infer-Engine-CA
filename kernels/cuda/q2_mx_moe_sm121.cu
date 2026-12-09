@@ -177,6 +177,7 @@ spark_q2_mx_mul_mat_mmq_prefill_sm121_kernel(
     const uint8_t               * SPARK_RESTRICT weights_q2_bytes,
     size_t                                       row_stride_b,
     const spark_cuda_block_q8_1 * SPARK_RESTRICT acts_q8_1,
+    size_t                                       act_tok_stride,
     float                       * SPARK_RESTRICT dst,
     size_t                                       dst_col_stride,
     int                                          n_in,
@@ -213,7 +214,7 @@ spark_q2_mx_mul_mat_mmq_prefill_sm121_kernel(
             const int sub_g   = k_sub_base + s_local;
 
             if (tok_g < n_tokens && sub_g < total_subs) {
-                const spark_cuda_block_q8_1 * bq8 = &acts_q8_1[(size_t)tok_g * (size_t)total_subs + sub_g];
+                const spark_cuda_block_q8_1 * bq8 = &acts_q8_1[(size_t)tok_g * act_tok_stride + (size_t)sub_g];
                 s_act_d[t_local][s_local] = __low2float(bq8->ds);
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
@@ -412,6 +413,7 @@ extern "C" void spark_cuda_launch_q2_mx_mmq_prefill(
     const void * weights_q2,
     size_t       row_stride_b,
     const void * acts_q8_1,
+    size_t       act_tok_stride,
     float      * dst,
     size_t       dst_col_stride,
     int          n_in,
@@ -419,6 +421,7 @@ extern "C" void spark_cuda_launch_q2_mx_mmq_prefill(
     int          n_tokens,
     cudaStream_t stream)
 {
+    const size_t eff_act_stride = (act_tok_stride > 0) ? act_tok_stride : (size_t)(n_in / QK_MXFP4_MICRO);
     const dim3 block(256, 1, 1);
     const dim3 grid(
         (unsigned int)((n_out    + SPARK_MMQ_TILE_ROWS - 1) / SPARK_MMQ_TILE_ROWS),
@@ -429,6 +432,7 @@ extern "C" void spark_cuda_launch_q2_mx_mmq_prefill(
         static_cast<const uint8_t *>(weights_q2),
         row_stride_b,
         static_cast<const spark_cuda_block_q8_1 *>(acts_q8_1),
+        eff_act_stride,
         dst,
         dst_col_stride,
         n_in,

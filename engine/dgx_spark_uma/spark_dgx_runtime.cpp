@@ -242,55 +242,20 @@ int spark_grace_pin_cortex_x925(int verbose) {
     return 0;
 }
 
+#if !defined(SPARK_CUDA_L2_IMPL)
 int spark_gb10_pin_l2_window(
     void * device_ptr,
     size_t num_bytes,
     size_t persist_pool_bytes,
     void * opaque_stream)
 {
-#if defined(SPARK_USE_CUDA) || defined(__CUDACC__)
-    if (!device_ptr || num_bytes == 0) return -1;
-
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return -1;
-
-    int max_persist = 0;
-    if (cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, dev) != cudaSuccess ||
-        max_persist <= 0) {
-        return 0;
-    }
-
-    size_t target_pool = (persist_pool_bytes > 0) ? persist_pool_bytes : (16ULL * 1024ULL * 1024ULL);
-    if (target_pool > (size_t)max_persist) {
-        target_pool = (size_t)max_persist;
-    }
-
-    if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, target_pool) != cudaSuccess) {
-        return -1;
-    }
-
-    cudaStreamAttrValue attr;
-    memset(&attr, 0, sizeof(attr));
-    const size_t win_bytes = (num_bytes <= target_pool) ? num_bytes : target_pool;
-    attr.accessPolicyWindow.base_ptr  = device_ptr;
-    attr.accessPolicyWindow.num_bytes = win_bytes;
-    attr.accessPolicyWindow.hitRatio  = 1.0f;
-    attr.accessPolicyWindow.hitProp   = cudaAccessPropertyPersisting;
-    attr.accessPolicyWindow.missProp  = cudaAccessPropertyStreaming;
-
-    cudaStream_t stream = (cudaStream_t)opaque_stream;
-    if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
-        return -1;
-    }
-    return 1;
-#else
     (void)device_ptr;
     (void)num_bytes;
     (void)persist_pool_bytes;
     (void)opaque_stream;
     return 0;
-#endif
 }
+#endif
 
 int spark_dgx_runtime_init(size_t expected_model_bytes, int verbose) {
     spark_uma_mem_stats st;

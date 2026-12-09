@@ -121,18 +121,15 @@ static const float SPARK_MAYBE_UNUSED SPARK_MXFP4_E2M1_LUT[16] = {
 /* Convert OCP E8M0 byte to float32 scale = 2^(e - 127). e == 0xFF is NaN/zero-safe guarded. */
 static inline float spark_e8m0_to_fp32(uint8_t e) {
     if (e == 0) {
-        /* 2^-127 subnormal scale */
         return ldexpf(1.0f, -127);
     }
     if (e == 0xFF) {
         return 0.0f;
     }
-    union {
-        uint32_t u;
-        float    f;
-    } conv;
-    conv.u = ((uint32_t)e) << 23;
-    return conv.f;
+    const uint32_t u = ((uint32_t)e) << 23;
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
 }
 
 /* Convert positive float scale to nearest OCP E8M0 exponent byte */
@@ -199,10 +196,18 @@ static inline uint8_t spark_q2_mx_make_sm(uint8_t cb, uint8_t m_q) {
 #define SPARK_RESTRICT
 #endif
 
-/* CPU / Host API declarations (implemented in kernels/cpu/q2_mx_cpu.c) */
-void quantize_row_q2_mx_ref(const float * SPARK_RESTRICT x, block_q2_mx * SPARK_RESTRICT y, int64_t k);
+#if defined(_WIN32) && defined(SPARK_SHARED_LIB_BUILD)
+#define SPARK_Q2_API __declspec(dllexport)
+#elif defined(__GNUC__) || defined(__clang__)
+#define SPARK_Q2_API __attribute__((visibility("default")))
+#else
+#define SPARK_Q2_API
+#endif
 
-void quantize_row_q2_mx_imatrix(
+/* CPU / Host API declarations (implemented in kernels/cpu/q2_mx_cpu.c) */
+SPARK_Q2_API void quantize_row_q2_mx_ref(const float * SPARK_RESTRICT x, block_q2_mx * SPARK_RESTRICT y, int64_t k);
+
+SPARK_Q2_API void quantize_row_q2_mx_imatrix(
     const float * SPARK_RESTRICT x,
     const float * SPARK_RESTRICT imatrix_weights,
     block_q2_mx * SPARK_RESTRICT y,
@@ -212,46 +217,53 @@ void quantize_row_q2_mx_imatrix(
  * Direct lossless-exponent transcode from 4 x OCP MXFP4 blocks (128 weights, 68 bytes)
  * to 1 x Q2_MX super-microblock (128 weights, 40 bytes) WITHOUT any intermediate BF16 file.
  */
-void transcode_mxfp4_to_q2_mx_row(
+SPARK_Q2_API void transcode_mxfp4_to_q2_mx_row(
     const spark_block_mxfp4 * SPARK_RESTRICT src_mxfp4,
     const float             * SPARK_RESTRICT imatrix_weights, /* optional: NULL for uniform weighting */
     block_q2_mx             * SPARK_RESTRICT dst_q2_mx,
     int64_t                                  k);
 
-void dequantize_row_q2_mx(const block_q2_mx * SPARK_RESTRICT x, float * SPARK_RESTRICT y, int64_t k);
+SPARK_Q2_API void dequantize_row_q2_mx(const block_q2_mx * SPARK_RESTRICT x, float * SPARK_RESTRICT y, int64_t k);
 
-/* Portable IEEE-754 FP16 <-> FP32 helpers for exact 36-byte binary compatibility with ggml's `block_q8_1` */
+/* Portable strict-aliasing-clean IEEE-754 FP16 <-> FP32 helpers for exact 36-byte `block_q8_1` parity */
+static inline float spark_bits_to_fp32(uint32_t u) {
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline uint32_t spark_fp32_to_bits(float f) {
+    uint32_t u = 0u;
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
 static inline float spark_fp16_to_fp32(uint16_t h) {
-    const uint32_t w = (uint32_t)h << 16;
-    const uint32_t sign = w & 0x80000000u;
-    const uint32_t two_w = w + w;
+    const uint32_t w          = (uint32_t)h << 16;
+    const uint32_t sign       = w & 0x80000000u;
+    const uint32_t two_w      = w + w;
     const uint32_t exp_offset = 0xE0u << 23;
-    union { uint32_t u; float f; } exp_scale = { 0x7800000u };
-    union { uint32_t u; float f; } norm_v    = { (two_w >> 4) + exp_offset };
-    const float normalized = norm_v.f * exp_scale.f;
+    const float    exp_scale  = spark_bits_to_fp32(0x07800000u);
+    const float    normalized = spark_bits_to_fp32((two_w >> 4) + exp_offset) * exp_scale;
     const uint32_t magic_mask = 126u << 23;
-    const float magic_bias = 0.5f;
-    union { uint32_t u; float f; } denorm_v  = { (two_w >> 17) | magic_mask };
-    const float denormalized = denorm_v.f - magic_bias;
-    const uint32_t two_zero = 0x01u << 27;
-    union { uint32_t u; float f; } res;
-    res.f = (two_w < two_zero) ? denormalized : normalized;
-    res.u |= sign;
-    return res.f;
+    const float    magic_bias = 0.5f;
+    const float    denorm     = spark_bits_to_fp32((two_w >> 17) | magic_mask) - magic_bias;
+    const uint32_t two_zero   = 0x01u << 27;
+    const float    mag        = (two_w < two_zero) ? denorm : normalized;
+    return spark_bits_to_fp32(spark_fp32_to_bits(mag) | sign);
 }
 
 static inline uint16_t spark_fp32_to_fp16(float f) {
-    union { float f; uint32_t u; } v = { f };
-    const uint32_t sign = (v.u >> 16) & 0x8000u;
-    const uint32_t rest = v.u & 0x7FFFFFFFu;
+    const uint32_t u    = spark_fp32_to_bits(f);
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const uint32_t rest = u & 0x7FFFFFFFu;
     if (rest >= 0x47800000u) {
-        return (uint16_t)(sign | 0x7C00u); /* Inf / clamp */
+        return (uint16_t)(sign | 0x7C00u);
     }
     if (rest < 0x33000000u) {
-        return (uint16_t)sign; /* Zero */
+        return (uint16_t)sign;
     }
     if (rest < 0x38800000u) {
-        /* Subnormal FP16 */
         const uint32_t shift = 113u - (rest >> 23);
         const uint32_t mant  = (0x800000u | (rest & 0x7FFFFFu)) >> shift;
         return (uint16_t)(sign | ((mant + 0x1000u) >> 13));
@@ -272,10 +284,10 @@ typedef struct spark_block_q8_1 {
 static_assert(sizeof(spark_block_q8_1) == 36, "spark_block_q8_1 must match ggml block_q8_1 (36 bytes)");
 #endif
 
-void quantize_row_q8_1_spark(const float * SPARK_RESTRICT x, spark_block_q8_1 * SPARK_RESTRICT y, int64_t k);
+SPARK_Q2_API void quantize_row_q8_1_spark(const float * SPARK_RESTRICT x, spark_block_q8_1 * SPARK_RESTRICT y, int64_t k);
 
 /* Dot product: Q2_MX weights dot Q8_1 activations (ARMv9.2 NEON SDOT accelerated on Grace X925) */
-void ggml_vec_dot_q2_mx_q8_1(
+SPARK_Q2_API void ggml_vec_dot_q2_mx_q8_1(
     int                        n,
     float                    * SPARK_RESTRICT s,
     size_t                     bs,

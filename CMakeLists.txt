@@ -89,7 +89,8 @@ if(SPARK_ENABLE_CUDA)
     target_compile_options(spark_mimo_cuda_sm121 PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math -lineinfo -Xptxas=-v>
     )
-    target_compile_definitions(spark_mimo_core PUBLIC SPARK_USE_CUDA=1)
+    target_compile_definitions(spark_mimo_cuda_sm121 PUBLIC SPARK_CUDA_L2_IMPL=1)
+    target_compile_definitions(spark_mimo_core PUBLIC SPARK_USE_CUDA=1 SPARK_CUDA_L2_IMPL=1)
     target_link_libraries(spark_mimo_core PUBLIC spark_mimo_cuda_sm121 CUDA::cudart)
 endif()
 

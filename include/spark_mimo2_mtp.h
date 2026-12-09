@@ -31,6 +31,12 @@
 #include <stddef.h>
 #include <vector>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SPARK_MTP_API __attribute__((visibility("default")))
+#else
+#define SPARK_MTP_API
+#endif
+
 namespace spark_mimo {
 
 using llama_token_id = int32_t;
@@ -82,7 +88,7 @@ struct IDFlashSidecarCallbacks {
     virtual void sync_dflash_kv_position(int valid_pos) = 0;
 };
 
-class SparkMimo2SpecEngine {
+class SPARK_MTP_API SparkMimo2SpecEngine {
 public:
     explicit SparkMimo2SpecEngine(const SparkMtpConfig & cfg = SparkMtpConfig());
 
